@@ -1,0 +1,25 @@
+# Zadatak 2 - code review sensor_loop_v2.c
+  
+**K** = kritično - reset, korupcija, gubitak podataka; 
+**O** = ozbiljno; 
+**V** = vrlo malo;
+
+## Nalazi
+
+|   linija | oznaka | težina | mehanizam | okidač | domet | popravak | compiler |
+|---|---|---|---|---|---|---|---|
+| 77–79 | BUG | K | `%s` sprema string u `name[8]` gdje stane samo sedam znakova i terminator, a po ugovoru max 40 znakova se može pročitati iz NVM config. | Čitanje nekog stringa iz konfiguracije preko 7 znakova. | Pišemo po memoriji izvan granica polja - ako prepiše npr. povratnu adresu na stack-u funkcije, u PC učita invalidna adresa što je HardFault. | Za ugovor od 40 znakova koristiti `char name[41]` i `%40s` ili pronaći granicu imena bez kopiranja. | tiho |
+| 79–85, 139–142 | BUG | O | Pročitani gain se cast-a u `uint8_t` bez provjere. | Npr`f 256` postavlja pojačanje na 0, a `f -1` na 255. | `cfg_load` prihvati promijenjeni `g_cfg.gain` bez  `dropped++`. | Broj čitati pomoću `strtol`, provjeriti da je pročitan broj, i da je unutar  `0..UINT8_MAX`. Na grešku vratiti vrijednost različitu od 2 bez izmjene `cfg`. | tiho |
+| 56–57, 97–100 | BUG | K | Alocirano `g_frame[72]`, CRC se upisuje u pointer na zadnji bajt u polju, CRC zauzima dva. Pišemo po memoriji izvan granica polja. | Svaki `frame_seal` nakon uspješnog čitanja. | Ovisno o kompajleru, možemmo upisati viši bajt CRC-a u niži bajt g_seq brojača prije inkrementa, ili koruptirati neki drugi dio memorije. | Upisati CRC bajt po bajt u `g_frame[FRAME_MAX - 2u]` i `g_frame[FRAME_MAX - 1u]` ili odmah nakon payload-a, na `g_frame[n+4]` i na `g_frame[n+5]` uz provjeru `n+5 < sizeof(g_frame)` ovisno o protokolu | `-Wcast-align` baca warning za poravnanje za `*(uint16_t *)p = crc;` |
+| 20, 105, 111–112, 132–136 | BUG | K | `bulk_flush` krši ugovor `len <= 64`. Vrijednost 300 stane u `uint16_t`, ali na liniji 105 postaje `300 mod 256 = 44`;  |  `bulk_flush()` za punih 300 B. | UART dobije 48 B sa zaglavljem, a `g_bulk[44..299]` se ne pošalje. Nestane 256 B bez prijave greške. | Možda podijeliti g_bulk na 64-bajtne odsječke. U `tx_send_block` prije sužavanja provjeriti `len > 64` i vratiti grešku ako je. | tiho |
+|  160–162 | BUG | K | Ako dođe novi ADC1 interrupt između čitanja `g_data_ready`na 160 i brisanja na 161, izgubili smo podatke sa senzora. Također ako tijekom petlje nakon `if(g_data_ready)` stigne više novih trigger-a pročitati ćemo samo zadnji uzorak | Dva ADC1 interrupta u kratko vrijeme, ili drugi prekid između provjere i brisanja koji traje dulje od perioda 10kHz triggera (100us) ili trajanje obrade nakon `if(g_data_ready)` dulje od perioda prekida | Za više okidanja prekida samo jedan `sensor_read`; izgubili podatke s ADC-a, a `g_stats.dropped` ne bilježi to. | Svaki uzorak spremati u fifo iz interrupt-a i dodati kritičnu sekciju (onemogućiti interrupt-e) oko čitanja i brisanja `g_data_ready`. | tiho |
+| 120, 123, 126 | BUG | O | Blokirajuće čitanje registara bez timeout-a. | Poziv `i2c_read_reg` dok su `SB` ili `TXE` ili `RXNE` trajno 0.  |  Ovisi o kontroli toka, možda zapne dovoljno dugo da watchdog resetira. | Svakom čekanju zadati rok i provjeravati greške. Pri grešci prekinuti prijenos i vratiti kod greške. | tiho |
+| 96   | BUG | O | CRC se računa nad prvih 71 B buffer-a `g_frame`, umjesto nad zaglavljem i aktualnim podacima. Za uzorak od 6 B samo su bajtovi 0–9 dio poruke. | U `g_frame` mogu biti zaostali podaci koji nisu 0 nakon bulk_flush. | Isti sadržaj okvira može dati različit CRC ovisno o prethodnom prometu.  | Prenijeti stvarnu duljinu `len = 4u + n` u `frame_seal` i računati `crc16_ccitt(g_frame, len)`. | tiho |
+| 94-100, 103-112, 164–166 | BUG | O | Logika pripreme slanja, na UART se šalje samo `4 + n` bajtova, bez CRC-a.   | Uspješan uzorak šalje 10 B umjesto 12 B s CRC-om. | Prijamnik ne dobije izračunati CRC ni za jedan okvir, a `g_stats.frames` svejedno raste za uzorak. | Objediniti sastavljanje, dodavanje CRC-a i slanje u `tx_send_block`. Predati UART-u `4u + n + 2u` bajtova. | tiho |
+| 8, 61–72, 163 | NIJE BUG | V | `c.valid = 1u` mijenja samo lokalnu kopiju,  `calib_set` postavlja`g_cal.valid` pri pokretanju.  | Svaki poziv nakon ugovorenog učitavanja kalibracije. | - | Ukloniti suvišnu liniju 72 i zavaravajući komentar. | tiho |
+| 22–26, 164 | NIJE BUG | V | Nije definirano kako će izgledati sample_t struktura na žici | U petlji se `sample_t` cast-a na `uint8_t` pointer i u `tx_send_block` kopira u izlazni buffer. | Kako će struktura s uzorkom izgledati serijalizirana u bufferu ovisi o kompajleru. | Napraviti eksplicitnu serijalizaciju. | tiho |
+
+## Sumnje
+
+1. **61–71, 163 — raspon kalibracije.** Nije dan raspon koeficijenata iz NVRAM-a ni ulazne temperature. Izračunati `calib_apply` sa stvarnim dopuštenim ekstremima iz NVRAM konfiguracije i provjeriti je li konačni rezultati stanu u int16_t.
+2. **145–152, 159–171 — trajanje interrupt-a 10 kHz** U ADC prekidu ima operacija sa floating point podacima. Izmjeriti GPIO impulsom trajanje prekida i vidjeti je li sumjerljivo sa 100 us (10kHz). Svakako je dobra praksa skratiti trajanje prekida što je više moguće. 
